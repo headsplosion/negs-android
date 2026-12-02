@@ -51,7 +51,10 @@ object Depth {
     /** Estimates the depth of `photo`; takes a few seconds. */
     fun estimate(context: Context, photo: Bitmap): DepthMap {
         val ort = session(context)
-        val small = Bitmap.createScaledBitmap(photo, SIZE, SIZE, true)
+        // The decoder's bitmaps live in graphics memory; pixels can only be read from a copy.
+        val soft = photo.copy(Bitmap.Config.ARGB_8888, false)
+        val small = Bitmap.createScaledBitmap(soft, SIZE, SIZE, true)
+        soft.recycle()
         val pixels = IntArray(SIZE * SIZE)
         small.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
         val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
