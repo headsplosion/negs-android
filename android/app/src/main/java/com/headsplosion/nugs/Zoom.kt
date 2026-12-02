@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -36,11 +37,12 @@ private fun View.to(zoom: Float, at: Offset, drag: Offset, box: IntSize, picture
 
 /** The developed photo: pinch to zoom, drag to look around, double tap to jump in and out. */
 @Composable
-fun ZoomImage(picture: Bitmap, view: View, change: (View) -> Unit) {
+fun ZoomImage(picture: Bitmap, view: View, mark: Offset? = null, tap: ((Offset) -> Unit)? = null, change: (View) -> Unit) {
     // The preview is replaced as settings change; the gestures read the newest.
     val image by rememberUpdatedState(picture)
     val current by rememberUpdatedState(view)
     val send by rememberUpdatedState(change)
+    val onTap by rememberUpdatedState(tap)
     Box(
         Modifier.fillMaxSize().clipToBounds()
             .pointerInput(Unit) {
@@ -50,7 +52,16 @@ fun ZoomImage(picture: Bitmap, view: View, change: (View) -> Unit) {
                 }
             }
             .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = { tap ->
+                detectTapGestures(onTap = { tapped ->
+                    // Back through the zoom, then to a fraction of the picture.
+                    val centre = Offset(size.width / 2f, size.height / 2f)
+                    val local = centre + (tapped - centre - current.pan) / current.zoom
+                    val fit = min(size.width.toFloat() / image.width, size.height.toFloat() / image.height)
+                    val shown = Offset(image.width * fit, image.height * fit)
+                    val inside = (local - (Offset(size.width.toFloat(), size.height.toFloat()) - shown) / 2f)
+                    val fraction = Offset(inside.x / shown.x, inside.y / shown.y)
+                    if (fraction.x in 0f..1f && fraction.y in 0f..1f) onTap?.invoke(fraction)
+                }, onDoubleTap = { tap ->
                     val at = tap - Offset(size.width / 2f, size.height / 2f)
                     send(if (current.zoom > 1.2f) View() else current.to(4f, at, Offset.Zero, size, image))
                 })
@@ -65,6 +76,21 @@ fun ZoomImage(picture: Bitmap, view: View, change: (View) -> Unit) {
                 translationY = view.pan.y
             },
         )
+        if (mark != null) androidx.compose.foundation.Canvas(
+            Modifier.fillMaxSize().graphicsLayer {
+                scaleX = view.zoom
+                scaleY = view.zoom
+                translationX = view.pan.x
+                translationY = view.pan.y
+            },
+        ) {
+            val fit = min(size.width / picture.width, size.height / picture.height)
+            val shown = Offset(picture.width * fit, picture.height * fit)
+            val at = (Offset(size.width, size.height) - shown) / 2f + Offset(mark.x * shown.x, mark.y * shown.y)
+            val line = 2.dp.toPx() / view.zoom
+            drawCircle(Color.White, 22.dp.toPx() / view.zoom, at, style = androidx.compose.ui.graphics.drawscope.Stroke(line))
+            drawCircle(Color(0xFFD9482F), 3.dp.toPx() / view.zoom, at)
+        }
         if (view.zoom > 1.01f) Surface(
             Modifier.align(Alignment.TopEnd),
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),

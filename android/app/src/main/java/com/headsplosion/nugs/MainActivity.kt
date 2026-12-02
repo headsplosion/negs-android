@@ -50,7 +50,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-private val tabs = listOf("Crop", "Presets", "Prep", "Stock", "Camera", "Film", "Print", "Scan", "Output")
+private val tabs = listOf("Crop", "Focus", "Presets", "Prep", "Stock", "Camera", "Film", "Print", "Scan", "Output")
 
 class MainActivity : ComponentActivity() {
     private var shared by mutableStateOf<Uri?>(null)
@@ -77,12 +77,14 @@ class MainActivity : ComponentActivity() {
 }
 
 /** What a preview shows; a change to any of it develops again. */
-private data class Shot(val source: File, val edit: Edit, val crop: Crop, val maxSide: Int = 1080)
+private data class Focus(val x: Float, val y: Float, val aperture: Float)
+
+private data class Shot(val source: File, val edit: Edit, val crop: Crop, val maxSide: Int = 1080, val focus: Focus? = null)
 
 /** The engine runs one call at a time. */
 private val engine = Mutex()
 
-private fun request(catalog: Catalog, shot: Shot, maxSide: Int, preview: Boolean): String {
+private fun request(catalog: Catalog, shot: Shot, maxSide: Int, preview: Boolean, depth: File?): String {
     val (_, edit, crop) = shot
     val frame = JSONObject()
         .put("ratio", ratios[crop.ratio].second.toDouble()).put("zoom", crop.zoom.toDouble())
@@ -93,6 +95,10 @@ private fun request(catalog: Catalog, shot: Shot, maxSide: Int, preview: Boolean
         .put("film", edit.film).put("paper", edit.paper).put("max_side", maxSide).put("preview", preview)
         .put("crop", frame).put("grain", edit.grain.toDouble()).put("params", edit.params(catalog))
         .put("border", border?.request() ?: JSONObject.NULL)
+        .put("focus", shot.focus?.takeIf { depth != null }?.let {
+            JSONObject().put("depth", depth!!.path).put("x", it.x.toDouble()).put("y", it.y.toDouble())
+                .put("aperture", it.aperture.toDouble())
+        } ?: JSONObject.NULL)
         .toString()
 }
 
@@ -117,6 +123,11 @@ private fun ComponentActivity.Screen(shared: Uri?) {
     var tab by remember { mutableIntStateOf(0) }
     var large by remember { mutableStateOf(false) }
     var view by remember { mutableStateOf(View()) }
+    var depth by remember { mutableStateOf<DepthMap?>(null) }
+    var point by remember { mutableStateOf<Offset?>(null) }
+    var aperture by remember { mutableFloatStateOf(2.8f) }
+    var blurOn by remember { mutableStateOf(false) }
+    val depthFile = File(cacheDir, "depth.png")
     // Zoomed in, the preview develops at the export size, to show real detail.
     val detail by remember { derivedStateOf { view.zoom > 1.2f } }
     var busy by remember { mutableStateOf(false) }
@@ -151,6 +162,9 @@ private fun ComponentActivity.Screen(shared: Uri?) {
         preview = null
         crop = Crop()
         view = View()
+        depth = null
+        point = null
+        blurOn = false
         tab = 0
         message = "Frame it on this tab; the others show the developed photo."
     }
@@ -164,12 +178,13 @@ private fun ComponentActivity.Screen(shared: Uri?) {
         snapshotFlow {
             val file = source
             val side = if (!detail) 1080 else if (large) 4096 else 2048
-            if (file == null || catalog == null || tab == 0) null else Shot(file, edit, crop, side)
+            val focus = if (blurOn && depth != null) point?.let { Focus(it.x, it.y, aperture) } else null
+            if (file == null || catalog == null || tab == 0) null else Shot(file, edit, crop, side, focus)
         }.distinctUntilChanged().filterNotNull().conflate().collect { shot ->
             rendering = true
             try {
                 val output = File(cacheDir, "preview.jpg")
-                val made = request(catalog!!, shot, shot.maxSide, true)
+                val made = request(catalog!!, shot, shot.maxSide, true, depthFile)
                 message = call { Engine.develop(data!!.path, cacheDir.path, shot.source.path, output.path, made) }
                 preview = withContext(Dispatchers.IO) { load(output, shot.maxSide) }
             } catch (e: Throwable) {
@@ -201,12 +216,28 @@ private fun ComponentActivity.Screen(shared: Uri?) {
         message = "Straightened: rotate %.1f°, vertical %.1f°, horizontal %.1f°".format(angle - base, vertical, horizontal)
     }
 
+    // The first tap reads the photo's depth, which takes a few seconds.
+    fun focusOn(at: Offset) = run {
+        val photo = original ?: return@run
+        if (depth == null) {
+            message = "Reading depth…"
+            val found = withContext(Dispatchers.Default) {
+                Depth.estimate(this@Screen, photo).also { it.save(depthFile) }
+            }
+            depth = found
+        }
+        point = at
+        if (!blurOn) { blurOn = true; aperture = depth!!.suggest(at.x, at.y) }
+        message = "Focus set. Tap elsewhere to refocus."
+    }
+
     fun export() = run {
         val c = catalog ?: return@run
         val file = source ?: return@run
         message = "Developing full size…"
         val output = File(cacheDir, "developed.jpg")
-        val made = request(c, Shot(file, edit, crop), if (large) 4096 else 2048, false)
+        val focus = if (blurOn && depth != null) point?.let { Focus(it.x, it.y, aperture) } else null
+        val made = request(c, Shot(file, edit, crop, focus = focus), if (large) 4096 else 2048, false, depthFile)
         val report = call { Engine.develop(data!!.path, cacheDir.path, file.path, output.path, made) }
         withContext(Dispatchers.IO) { save(output) }
         message = "Saved to Pictures/Nugs · $report"
@@ -215,7 +246,11 @@ private fun ComponentActivity.Screen(shared: Uri?) {
     Column(Modifier.safeDrawingPadding()) {
         Box(Modifier.fillMaxWidth().fillMaxHeight(0.45f).padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
             val developed = preview.takeIf { tab != 0 }
-            if (developed != null) ZoomImage(developed, view) { view = it }
+            if (developed != null) ZoomImage(
+                developed, view,
+                mark = point.takeIf { tab == tabs.indexOf("Focus") && blurOn },
+                tap = if (tab == tabs.indexOf("Focus") && !busy) ({ at -> focusOn(at) }) else null,
+            ) { view = it }
             else original?.let { CropEditor(it, crop, ::adjust) }
         }
         if (rendering || busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -267,6 +302,18 @@ private fun ComponentActivity.Screen(shared: Uri?) {
                             OutlinedButton({ adjust(Crop()) }) { Text("Reset crop") }
                         }
                     }
+                    "Focus" -> if (original == null) Text("Choose a photo first.") else {
+                        Text("Tap the person or object to keep sharp. The rest blurs by how far it is from there, like a real lens.", style = MaterialTheme.typography.bodySmall)
+                        Toggle("Lens blur", blurOn && depth != null) { on ->
+                            if (on && point == null) message = "Tap the photo above to choose the focus."
+                            else if (!on) blurOn = false else blurOn = true
+                        }
+                        Dial("Aperture f/%.1f".format(aperture), aperture.toDouble(), 1.4, 8.0, 0.1, null) { aperture = it.toFloat() }
+                        Text("Wide (f/1.4) blurs the most; narrow (f/8) keeps more in focus.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton({ depth?.let { aperture = it.suggest(point!!.x, point!!.y) } }, enabled = depth != null && point != null) {
+                            Text("Suggest an aperture")
+                        }
+                    }
                     "Presets" -> Presets(c, edit, ::change) { message = it }
                     "Prep" -> for (section in controls.prep) {
                         // RAW white balance is for camera RAW files only.
@@ -288,7 +335,7 @@ private fun ComponentActivity.Screen(shared: Uri?) {
                         Heading("Export size")
                         Chips(listOf("2048" to "2048 px", "4096" to "4096 px"), if (large) "4096" else "2048") { large = it == "4096" }
                         Text(
-                            "Built on Negs and spektrafilm. Free software under GPL-3.0: github.com/headsplosion/negs-android",
+                            "Built on Negs and spektrafilm. Depth by Depth Anything V2 (Apache-2.0). Free software under GPL-3.0: github.com/headsplosion/negs-android",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }

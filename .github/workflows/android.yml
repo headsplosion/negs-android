@@ -23,6 +23,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+      # Depth Anything V2 Small (Apache-2.0), the model behind the Focus tab.
+      - uses: actions/cache@v4
+        id: depth
+        with:
+          path: android/app/src/main/assets/depth.onnx
+          key: depth-anything-v2-small-onnx
+      - name: Fetch the depth model
+        if: steps.depth.outputs.cache-hit != 'true'
+        run: |
+          curl -L --fail --retry 3 -o android/app/src/main/assets/depth.onnx \
+            https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx
+          test "$(stat -c %s android/app/src/main/assets/depth.onnx)" -gt 50000000
       - name: Build the film engine
         run: |
           cargo install cargo-ndk --locked

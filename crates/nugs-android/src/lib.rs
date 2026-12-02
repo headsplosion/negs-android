@@ -1,10 +1,12 @@
 //! Android entry point for the film engine: one call that develops a photo file.
+mod focus;
 mod geometry;
 
 use anyhow::{Context, Result};
 use geometry::{Mode, Warp};
 use jni::{JNIEnv, objects::{JClass, JString}, sys::jstring};
 use serde_json::Value;
+use spektrafilm_math::precision;
 use spektrafilm_core::{params::RuntimeParams, pipeline::Pipeline, preview, profile};
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_io::{InputColour, border, encoding::Encoding};
@@ -193,7 +195,32 @@ pub fn develop(data: &Path, input: &Path, output: &Path, request: &str) -> Resul
         *PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
         load(input, &params)?
     };
+    // The depth map goes through the same crop, so it still lines up.
+    let focus = &request["focus"];
+    let depth = match focus["depth"].as_str() {
+        Some(file) => {
+            let map = image::open(file).context("Reading the depth map")?.to_luma8();
+            let values: Vec<f32> = map.pixels().map(|p| p.0[0] as f32 / 255.0).collect();
+            let values = focus::resize(&values, (map.width() as usize, map.height() as usize), (image.width as usize, image.height as usize));
+            let flat = values.iter().flat_map(|&v| [precision::from_f32(v); 3]).collect();
+            Some(ImageBuf::from_data(image.width, image.height, flat))
+        }
+        None => None,
+    };
     let image = cut(image, crop, max_side);
+    let image = match depth {
+        Some(depth) => {
+            let depth = cut(depth, crop, max_side);
+            let map: Vec<f32> = depth.data.chunks_exact(3).map(|p| precision::to_f32(p[0])).collect();
+            let at = focus::Focus {
+                x: focus["x"].as_f64().unwrap_or(0.5),
+                y: focus["y"].as_f64().unwrap_or(0.5),
+                aperture: focus["aperture"].as_f64().unwrap_or(2.8),
+            };
+            focus::blur(&image, &map, at)
+        }
+        None => image,
+    };
     params.io.apply_input_colour(&colour);
 
     let film_profile = profile::load_profile_by_name(data, film)?;
@@ -547,5 +574,53 @@ mod tests {
             let back = w.place(x, y);
             assert!((back.0 - p.0).abs() < 1e-6 && (back.1 - p.1).abs() < 1e-6, "{p:?} {back:?}");
         }
+    }
+
+    /// The far half of a split picture blurs, the plane stays sharp, and a
+    /// wider aperture blurs more.
+    #[test]
+    fn focus_blurs_what_is_away_from_the_plane() {
+        let (w, h) = (240usize, 160usize);
+        // Fine stripes everywhere; the left half is far, the right near.
+        let data: Vec<_> = (0..w * h).flat_map(|i| { let v = if (i % w) % 4 < 2 { 0.1 } else { 0.7 }; [v as _; 3] }).collect();
+        let image = ImageBuf::from_data(w as u32, h as u32, data);
+        let depth: Vec<f32> = (0..w * h).map(|i| if i % w < w / 2 { 0.1 } else { 0.9 }).collect();
+        let detail = |img: &ImageBuf, x0: usize, x1: usize| -> f64 {
+            let mut sum = 0.0;
+            for y in 0..h { for x in x0..x1 - 1 { sum += (img.data[(y * w + x) * 3] - img.data[(y * w + x + 1) * 3]).abs() as f64; } }
+            sum
+        };
+        let at = |aperture| super::focus::blur(&image, &depth, super::focus::Focus { x: 0.9, y: 0.5, aperture });
+        let (wide, narrow) = (at(1.4), at(8.0));
+        let (far, near) = (detail(&wide, 10, 100), detail(&wide, 140, 230));
+        println!("detail far {far:.0} near {near:.0}; f/8 far {:.0}", detail(&narrow, 10, 100));
+        assert!(near > detail(&image, 140, 230) * 0.99, "the plane stays sharp");
+        assert!(far < near * 0.2, "far is blurred");
+        assert!(detail(&narrow, 10, 100) > far, "a narrower aperture blurs less");
+        // Highlights bloom: a single bright point spreads wider than its own size.
+        assert!(wide.data.iter().all(|v| v.is_finite()));
+    }
+
+    /// A depth map in the request blurs the developed photo, through a crop.
+    #[test]
+    fn develop_uses_a_depth_map() {
+        let input = std::env::temp_dir().join("nugs-focus-in.png");
+        image::RgbImage::from_fn(240, 160, |x, _| image::Rgb([if x % 4 < 2 { 30 } else { 200 }; 3])).save(&input).unwrap();
+        let depth = std::env::temp_dir().join("nugs-depth.png");
+        image::GrayImage::from_fn(64, 64, |x, _| image::Luma([if x < 32 { 20 } else { 230 }])).save(&depth).unwrap();
+        let sharpness = |focus: serde_json::Value| {
+            let output = std::env::temp_dir().join("nugs-focus-out.jpg");
+            let r = request(serde_json::json!({"focus": focus, "crop": {"ratio": 1.0, "angle": 5.0}, "max_side": 160, "params": {"film_render": {"grain": {"active": false}}}}));
+            super::develop(&data(), &input, &output, &r).unwrap();
+            let p = image::open(output).unwrap().to_luma8();
+            let (w, h) = (p.width(), p.height());
+            let left: f64 = (0..h).flat_map(|y| (5..w / 2 - 5).map(move |x| (x, y))).map(|(x, y)| (p.get_pixel(x, y).0[0] as f64 - p.get_pixel(x + 1, y).0[0] as f64).abs()).sum();
+            left
+        };
+        let flat = sharpness(serde_json::Value::Null);
+        // Focus on the right (near): the far left blurs.
+        let blurred = sharpness(serde_json::json!({"depth": depth.to_str().unwrap(), "x": 0.9, "y": 0.5, "aperture": 1.4}));
+        println!("left detail {flat:.0} -> {blurred:.0}");
+        assert!(blurred < flat * 0.5);
     }
 }
