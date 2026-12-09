@@ -47,10 +47,18 @@ data class Border(
     }
 }
 
+/** Darkening (or tinting) of one edge, before the film is simulated. */
+data class Fade(
+    val enabled: Boolean = false, val edge: String = "bottom", val height: Double = 0.2,
+    val strength: Double = 0.7, val color: String = "#000000",
+) {
+    fun request(): JSONObject = JSONObject().put("edge", edge).put("height", height).put("strength", strength).put("color", color)
+}
+
 /** The film, paper and every setting changed from the engine's default, by path. */
 data class Edit(
     val film: String, val paper: String, val values: Map<String, Any> = emptyMap(),
-    val border: Border = Border(), val grain: Float = 1f,
+    val border: Border = Border(), val grain: Float = 1f, val fade: Fade = Fade(),
 ) {
     /** The value at `path`: yours, else the engine's default. */
     fun get(catalog: Catalog, path: String): Any? =
@@ -78,7 +86,7 @@ data class Edit(
         return copy(film = id, paper = target ?: paper, values = kept + ("io.scan_film" to next.positive))
     }
 
-    fun reset(catalog: Catalog) = Edit(film, paper, mapOf("io.scan_film" to catalog.film(film).positive), border)
+    fun reset(catalog: Catalog) = Edit(film, paper, mapOf("io.scan_film" to catalog.film(film).positive), border, 1f, fade)
 
     /** The engine's complete `RuntimeParams`. */
     fun params(catalog: Catalog): JSONObject {

@@ -221,6 +221,13 @@ pub fn develop(data: &Path, input: &Path, output: &Path, request: &str) -> Resul
         }
         None => image,
     };
+    let mut image = image;
+    // Auto exposure meters the picture as it was: a faded edge is darkness
+    // in the picture, not a reason to brighten the rest.
+    let unfaded = request["fade"].is_object().then(|| ImageBuf::from_data(image.width, image.height, image.data.clone()));
+    if request["fade"].is_object() {
+        fade(&mut image, &request["fade"]);
+    }
     params.io.apply_input_colour(&colour);
 
     let film_profile = profile::load_profile_by_name(data, film)?;
@@ -233,8 +240,12 @@ pub fn develop(data: &Path, input: &Path, output: &Path, request: &str) -> Resul
         let own = spektrafilm_core::grain::grain_settings(&film_profile, &params.film_render.grain).rms_granularity;
         params.film_render.grain.rms_granularity = Some(own.map(|v| v * grain));
     }
-    let pipeline = Pipeline::new_with_spectral(film_profile, paper_profile, params.clone(), data)
+    let mut pipeline = Pipeline::new_with_spectral(film_profile, paper_profile, params.clone(), data)
         .map_err(anyhow::Error::msg)?;
+    if let Some(unfaded) = &unfaded {
+        let ev = pipeline.frame_autoexposure_ev(unfaded);
+        pipeline = pipeline.with_autoexposure_ev(ev);
+    }
 
     let backend = BACKEND.get_or_init(spektrafilm_gpu::select_backend);
     let (developed, used) = pipeline
@@ -310,6 +321,46 @@ pub extern "system" fn Java_com_headsplosion_nugs_Engine_straighten<'local>(
     answer(&mut env, || {
         straighten(Path::new(&input), base.parse()?, &mode).map(|(a, v, h)| format!("{a} {v} {h}"))
     })
+}
+
+/// Darkens (or tints) one edge of the picture, easing out over `height` (a
+/// fraction of the picture's size across) and `strength` at the very edge,
+/// in the engine's linear light, so the film then treats it as part of the scene.
+fn fade(image: &mut ImageBuf, spec: &Value) {
+    let strength = spec["strength"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let height = spec["height"].as_f64().unwrap_or(0.0).clamp(0.01, 1.0) as f32;
+    if strength <= 0.0 {
+        return;
+    }
+    let hex = spec["color"].as_str().unwrap_or("#000000").trim_start_matches('#');
+    let channel = |i: usize| {
+        let v = u8::from_str_radix(hex.get(2 * i..2 * i + 2).unwrap_or("00"), 16).unwrap_or(0) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let colour = [channel(0), channel(1), channel(2)];
+    let edge = spec["edge"].as_str().unwrap_or("bottom");
+    let (w, h) = (image.width as usize, image.height as usize);
+    for y in 0..h {
+        for x in 0..w {
+            // How far in from the chosen edge, as a fraction of the way across.
+            let away = match edge {
+                "top" => (y as f32 + 0.5) / h as f32,
+                "left" => (x as f32 + 0.5) / w as f32,
+                "right" => 1.0 - (x as f32 + 0.5) / w as f32,
+                _ => 1.0 - (y as f32 + 0.5) / h as f32,
+            };
+            let t = (1.0 - away / height).clamp(0.0, 1.0);
+            let f = strength * t * t * (3.0 - 2.0 * t);
+            if f <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let at = (y * w + x) * 3 + c;
+                let v = precision::to_f32(image.data[at]);
+                image.data[at] = precision::from_f32(v + (colour[c] - v) * f);
+            }
+        }
+    }
 }
 
 /// Run `work` for Kotlin: "OK <reply>" or "ERR <reason>".
@@ -622,5 +673,24 @@ mod tests {
         let blurred = sharpness(serde_json::json!({"depth": depth.to_str().unwrap(), "x": 0.9, "y": 0.5, "aperture": 1.4}));
         println!("left detail {flat:.0} -> {blurred:.0}");
         assert!(blurred < flat * 0.5);
+    }
+
+    /// A bottom fade darkens the bottom of the developed photo, not the top.
+    #[test]
+    fn edge_fade_darkens_only_its_edge() {
+        let input = grey("nugs-fade.png");
+        let output = std::env::temp_dir().join("nugs-fade.jpg");
+        let rows = |fade: serde_json::Value| {
+            let r = request(serde_json::json!({"fade": fade, "params": {"film_render": {"grain": {"active": false}}}}));
+            super::develop(&data(), &input, &output, &r).unwrap();
+            let p = image::open(&output).unwrap().to_luma8();
+            let row = |y: u32| (0..p.width()).map(|x| p.get_pixel(x, y).0[0] as f64).sum::<f64>() / p.width() as f64;
+            (row(2), row(p.height() / 2), row(p.height() - 3))
+        };
+        let (top0, mid0, bottom0) = rows(serde_json::Value::Null);
+        let (top, mid, bottom) = rows(serde_json::json!({"edge": "bottom", "height": 0.3, "strength": 1.0, "color": "#000000"}));
+        println!("rows before {top0:.0} {mid0:.0} {bottom0:.0}, after {top:.0} {mid:.0} {bottom:.0}");
+        assert!((top - top0).abs() < 2.0 && (mid - mid0).abs() < 2.0, "the rest is untouched");
+        assert!(bottom < bottom0 * 0.25, "the edge goes dark");
     }
 }

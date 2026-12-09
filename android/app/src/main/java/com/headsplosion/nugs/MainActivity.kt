@@ -95,6 +95,7 @@ private fun request(catalog: Catalog, shot: Shot, maxSide: Int, preview: Boolean
         .put("film", edit.film).put("paper", edit.paper).put("max_side", maxSide).put("preview", preview)
         .put("crop", frame).put("grain", edit.grain.toDouble()).put("params", edit.params(catalog))
         .put("border", border?.request() ?: JSONObject.NULL)
+        .put("fade", edit.fade.takeIf { it.enabled }?.request() ?: JSONObject.NULL)
         .put("focus", shot.focus?.takeIf { depth != null }?.let {
             JSONObject().put("depth", depth!!.path).put("x", it.x.toDouble()).put("y", it.y.toDouble())
                 .put("aperture", it.aperture.toDouble())
@@ -331,6 +332,26 @@ private fun ComponentActivity.Screen(shared: Uri?) {
                         OutlinedButton({ change(edit.reset(c)) }, Modifier.fillMaxWidth()) { Text("Reset adjustments") }
                     }
                     "Output" -> {
+                        val fade = edit.fade
+                        Heading("Edge fade")
+                        Toggle("Fade an edge", fade.enabled) { change(edit.copy(fade = fade.copy(enabled = it))) }
+                        if (fade.enabled) {
+                            Text("Applied before the film look, so grain and halation sit on top of it.", style = MaterialTheme.typography.bodySmall)
+                            Chips(listOf("bottom" to "Bottom", "top" to "Top", "left" to "Left", "right" to "Right"), fade.edge) {
+                                change(edit.copy(fade = fade.copy(edge = it)))
+                            }
+                            Dial("Height (%)", fade.height * 100, 5.0, 80.0, 1.0, null) { change(edit.copy(fade = fade.copy(height = it / 100))) }
+                            Dial("Strength (%)", fade.strength * 100, 5.0, 100.0, 1.0, null) { change(edit.copy(fade = fade.copy(strength = it / 100))) }
+                            Chips(listOf("#000000" to "Black", "#1a0f08" to "Warm black", "#080d1a" to "Cool black"), fade.color) {
+                                change(edit.copy(fade = fade.copy(color = it)))
+                            }
+                            var typed by remember(fade.color) { mutableStateOf(fade.color) }
+                            OutlinedTextField(typed, {
+                                typed = it
+                                if (it.matches(Regex("#[0-9a-fA-F]{6}"))) change(edit.copy(fade = fade.copy(color = it.lowercase())))
+                            }, label = { Text("Colour (hex)") }, singleLine = true)
+                        }
+                        Heading("Border")
                         BorderControls(controls, edit.border) { change(edit.copy(border = it)) }
                         Heading("Export size")
                         Chips(listOf("2048" to "2048 px", "4096" to "4096 px"), if (large) "4096" else "2048") { large = it == "4096" }

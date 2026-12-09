@@ -27,6 +27,10 @@ private fun Preset.json(): JSONObject {
         .put("color", b.color).put("lineColor", b.lineColor)
     return JSONObject().put("name", name).put("film", edit.film).put("paper", edit.paper)
         .put("grain", edit.grain.toDouble()).put("values", values).put("border", border)
+        .put("fade", edit.fade.let {
+            JSONObject().put("enabled", it.enabled).put("edge", it.edge).put("height", it.height)
+                .put("strength", it.strength).put("color", it.color)
+        })
 }
 
 private fun preset(o: JSONObject): Preset {
@@ -39,6 +43,10 @@ private fun preset(o: JSONObject): Preset {
             else -> v
         }
     }
+    val f = o.optJSONObject("fade")
+    val fade = if (f == null) Fade() else Fade(
+        f.getBoolean("enabled"), f.getString("edge"), f.getDouble("height"), f.getDouble("strength"), f.getString("color"),
+    )
     val b = o.getJSONObject("border")
     val border = Border(
         b.getBoolean("enabled"), b.getString("style"), b.getBoolean("export"), b.getBoolean("instagram"),
@@ -47,7 +55,8 @@ private fun preset(o: JSONObject): Preset {
     )
     return Preset(
         o.getString("name"),
-        Edit(o.getString("film"), o.getString("paper"), values, border, o.getDouble("grain").toFloat()),
+        // Presets saved before the fade existed have none.
+        Edit(o.getString("film"), o.getString("paper"), values, border, o.getDouble("grain").toFloat(), fade),
     )
 }
 
